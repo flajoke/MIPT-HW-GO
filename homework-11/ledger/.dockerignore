@@ -1,0 +1,7 @@
+.git
+.env
+*.exe
+*.test
+cover.out
+cover.html
+README.md
