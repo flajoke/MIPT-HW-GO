@@ -1,0 +1,98 @@
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:19-alpine}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
+    ports:
+      - "${DB_BIND_ADDR:-127.0.0.1}:${DB_PUBLISHED_PORT:-15432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: ["sh", "-ec", 'exec redis-server --requirepass "$$REDIS_PASSWORD"']
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    profiles: ["tools"]
+    build:
+      context: ./tools
+      dockerfile: goose.Dockerfile
+    entrypoint: ["/app/goose", "-dir", "/migrations", "postgres", "${DATABASE_URL:?set DATABASE_URL in .env}"]
+    command: ["up"]
+    volumes:
+      - ./ledger/migrations:/migrations:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  ledger:
+    build: ./ledger
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      GRPC_HOST: ${GRPC_HOST:-0.0.0.0}
+      GRPC_PORT: ${GRPC_PORT:-50051}
+      STARTUP_TIMEOUT: ${STARTUP_TIMEOUT:-10s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+      READY_TIMEOUT: ${READY_TIMEOUT:-1s}
+      REPORT_WORK_DELAY: ${REPORT_WORK_DELAY:-0s}
+      BULK_WORK_DELAY: ${BULK_WORK_DELAY:-0s}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/ledger", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    init: true
+    stop_grace_period: ${STOP_GRACE_PERIOD:-10s}
+
+  gateway:
+    build: ./gateway
+    environment:
+      LEDGER_ADDR: ${LEDGER_ADDR:-ledger:50051}
+      HTTP_HOST: ${HTTP_HOST:-0.0.0.0}
+      HTTP_PORT: ${HTTP_PORT:-8080}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+      STARTUP_TIMEOUT: ${STARTUP_TIMEOUT:-10s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+      READY_TIMEOUT: ${READY_TIMEOUT:-1s}
+    ports:
+      - "${GATEWAY_BIND_ADDR:-127.0.0.1}:${GATEWAY_PUBLISHED_PORT:-8080}:${HTTP_PORT:-8080}"
+    depends_on:
+      db:
+        condition: service_healthy
+      ledger:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -qO- "http://127.0.0.1:$${HTTP_PORT}/ready"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    init: true
+    stop_grace_period: ${STOP_GRACE_PERIOD:-10s}
+
+volumes:
+  postgres_data:
