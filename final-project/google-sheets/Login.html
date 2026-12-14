@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><base target="_top"><meta charset="utf-8"><style>
+body{font:14px Arial,sans-serif;padding:16px;color:#172554}label{display:block;margin:14px 0 5px}input{box-sizing:border-box;width:100%;padding:9px;border:1px solid #94a3b8;border-radius:5px}button{margin-top:15px;padding:10px;background:#1d4ed8;color:white;border:0;border-radius:5px;cursor:pointer}#status{margin-top:16px;white-space:pre-wrap}
+</style></head><body>
+<p>Укажите публичный HTTPS-адрес запущенного API.</p>
+<label for="base">Адрес API</label><input id="base" placeholder="https://example.trycloudflare.com">
+<label for="email">Email</label><input id="email" type="email" autocomplete="username">
+<label for="password">Пароль</label><input id="password" type="password" minlength="8" autocomplete="current-password">
+<button onclick="submit(false)">Войти</button> <button onclick="submit(true)">Регистрация</button>
+<div id="status" role="status"></div>
+<script>
+const statusEl=document.getElementById('status');
+google.script.run.withSuccessHandler(v=>document.getElementById('base').value=v).getSavedUrl();
+function submit(register){statusEl.textContent='Подключение…';document.querySelectorAll('button').forEach(b=>b.disabled=true);google.script.run.withSuccessHandler(message=>{statusEl.textContent=message;document.getElementById('password').value='';enable();}).withFailureHandler(error=>{statusEl.textContent=error.message;enable();}).authenticate(document.getElementById('base').value,document.getElementById('email').value,document.getElementById('password').value,register);}
+function enable(){document.querySelectorAll('button').forEach(b=>b.disabled=false);}
+</script></body></html>

@@ -1,0 +1,102 @@
+name: cashcraft
+x-app: &app
+  build: .
+  restart: unless-stopped
+  environment: &environment
+    DB_HOST: db
+    DB_PORT: "5432"
+    DB_USER: cashcraft
+    DB_PASSWORD: ${POSTGRES_PASSWORD:?Run start.ps1 first}
+    DB_NAME: cashcraft
+    JWT_SECRET: ${JWT_SECRET:?Run start.ps1 first}
+    JWT_TTL: ${JWT_TTL:-1h}
+    BCRYPT_COST: ${BCRYPT_COST:-10}
+    REDIS_ADDR: redis:6379
+    REDIS_DB: ${REDIS_DB:-0}
+    REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    REPORT_CACHE_TTL: ${REPORT_CACHE_TTL:-30s}
+    BUDGET_CACHE_TTL: ${BUDGET_CACHE_TTL:-20s}
+  stop_grace_period: 15s
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cashcraft
+      POSTGRES_USER: cashcraft
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run start.ps1 first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U cashcraft -d cashcraft']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: [sh, -c, 'exec redis-server --save "" --appendonly no --requirepass "$$REDIS_PASSWORD"']
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *app
+    restart: "no"
+    command: [/app/migrate, up]
+    depends_on:
+      db:
+        condition: service_healthy
+  ledger:
+    <<: *app
+    command: [/app/ledger]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /app/probe, grpc, localhost:50051]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+  auth:
+    <<: *app
+    command: [/app/auth]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, /app/probe, grpc, localhost:50052]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+  gateway:
+    <<: *app
+    command: [/app/gateway]
+    environment:
+      <<: *environment
+      HTTP_ADDR: :8080
+      LEDGER_ADDR: ledger:50051
+      AUTH_ADDR: auth:50052
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-15s}
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      ledger:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /app/probe, http, http://localhost:8080/ready]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+volumes:
+  pgdata:
