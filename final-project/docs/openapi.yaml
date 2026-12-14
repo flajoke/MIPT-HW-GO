@@ -1,0 +1,551 @@
+openapi: 3.0.3
+info:
+  title: CashCraft — аналитика личных трат
+  version: 1.0.0
+  description: Gateway HTTP → gRPC Auth / Ledger. Деньги хранятся в целых копейках.
+    Лимит категории действует на все расходы за всё время; отчёт выбирает расходы
+    за указанный период. Нет бюджета — нет лимита. Данные изолированы по subject JWT.
+servers:
+- url: http://localhost:8080
+  description: Локальный Docker Compose
+security:
+- BearerAuth: []
+paths:
+  /api/auth/register:
+    post:
+      summary: Регистрация пользователя
+      operationId: postApiAuthRegister
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400': &id001
+          description: Неверные данные
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401': &id002
+          description: Требуется вход
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409': &id003
+          description: Превышен бюджет или email уже занят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413': &id004
+          description: Превышен размер запроса
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500': &id005
+          description: Внутренняя ошибка
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503': &id006
+          description: Сервис недоступен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504': &id007
+          description: Истёк срок запроса
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      security: []
+  /api/auth/login:
+    post:
+      summary: Вход и получение JWT
+      operationId: postApiAuthLogin
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Token'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      security: []
+  /api/budgets:
+    get:
+      summary: Список бюджетов текущего пользователя
+      operationId: getApiBudgets
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Budgets'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+    post:
+      summary: Создание или обновление лимита категории
+      operationId: postApiBudgets
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Budget'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Budget'
+  /api/transactions:
+    get:
+      summary: Список транзакций текущего пользователя
+      operationId: getApiTransactions
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transactions'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+    post:
+      summary: Добавление расхода; превышение лимита → 409 без записи
+      operationId: postApiTransactions
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionInput'
+  /api/reports/summary:
+    get:
+      summary: Отчёт за период с включёнными границами дат
+      operationId: getApiReportsSummary
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      parameters:
+      - in: query
+        name: from
+        required: true
+        schema:
+          type: string
+          format: date
+        example: '2026-12-01'
+      - in: query
+        name: to
+        required: true
+        schema:
+          type: string
+          format: date
+        example: '2026-12-31'
+  /api/transactions/bulk:
+    post:
+      summary: Конкурентный импорт JSON; индексы ошибок начинаются с 0
+      operationId: postApiTransactionsBulk
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 10000
+              items:
+                $ref: '#/components/schemas/TransactionInput'
+      parameters: &id008
+      - in: query
+        name: workers
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 4
+  /api/transactions/import.csv:
+    post:
+      summary: Импорт CSV до 5 MiB; index — номер CSV-записи с заголовком = 1
+      operationId: postApiTransactionsImportCsv
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      parameters: *id008
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema:
+              type: string
+            example: 'amount,category,description,date
+
+              125.50,еда,Обед,2026-12-13
+
+              '
+      description: Передавайте тело CSV напрямую, без multipart. Заголовок amount,category,description,date;
+        разделитель запятая или точка с запятой, десятичный разделитель точка. Каждая
+        успешная строка фиксируется отдельно. При таймауте повторы могут создать дубликаты.
+  /api/transactions/export.csv:
+    get:
+      summary: CSV всех транзакций пользователя
+      operationId: exportTransactionsCSV
+      responses:
+        '200':
+          description: UTF-8 CSV; опасные для таблиц текстовые значения экранированы
+            апострофом
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+  /ping:
+    get:
+      summary: Проверка HTTP-процесса
+      operationId: ping
+      security: []
+      responses:
+        '200':
+          description: pong
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: pong
+  /ready:
+    get:
+      summary: Готовность Auth, Ledger, PostgreSQL и Redis
+      operationId: getReady
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+        '400': *id001
+        '401': *id002
+        '409': *id003
+        '413': *id004
+        '500': *id005
+        '503': *id006
+        '504': *id007
+      security: []
+  /openapi.yaml:
+    get:
+      summary: Контракт OpenAPI
+      operationId: getOpenAPI
+      security: []
+      responses:
+        '200':
+          description: Данный документ
+          content:
+            application/yaml:
+              schema:
+                type: string
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+      additionalProperties: false
+      required:
+      - error
+    Credentials:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+          example: demo@example.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          format: password
+          description: 8–72 байта UTF-8
+      additionalProperties: false
+      required:
+      - email
+      - password
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        email:
+          type: string
+          format: email
+      additionalProperties: false
+      required:
+      - id
+      - email
+    Token:
+      type: object
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum:
+          - Bearer
+        expires_in:
+          type: integer
+          example: 3600
+      additionalProperties: false
+      required:
+      - access_token
+      - token_type
+      - expires_in
+    Budget:
+      type: object
+      properties:
+        category: &id010
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: еда
+        limit: &id009
+          type: number
+          minimum: 0.01
+          maximum: 100000000000
+          multipleOf: 0.01
+          example: 125.5
+      additionalProperties: false
+      required:
+      - category
+      - limit
+    Budgets:
+      type: array
+      items:
+        $ref: '#/components/schemas/Budget'
+    TransactionInput:
+      type: object
+      properties:
+        amount: *id009
+        category: *id010
+        description:
+          type: string
+          maxLength: 500
+          example: Обед
+        date:
+          type: string
+          format: date
+          example: '2026-12-13'
+      additionalProperties: false
+      required:
+      - amount
+      - category
+      - date
+    Transaction:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        amount: *id009
+        category: *id010
+        description:
+          type: string
+        date:
+          type: string
+          format: date
+      additionalProperties: false
+      required:
+      - id
+      - amount
+      - category
+      - description
+      - date
+    Transactions:
+      type: array
+      items:
+        $ref: '#/components/schemas/Transaction'
+    CategorySummary:
+      type: object
+      properties:
+        category: *id010
+        amount: &id011
+          type: number
+          minimum: 0
+          multipleOf: 0.01
+        limit:
+          type: number
+          minimum: 0
+          multipleOf: 0.01
+          nullable: true
+        used_percent:
+          type: number
+          nullable: true
+          description: Расходы за период / текущий лимит категории × 100
+      additionalProperties: false
+      required:
+      - category
+      - amount
+      - limit
+      - used_percent
+    Report:
+      type: object
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        total: *id011
+        categories:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategorySummary'
+      additionalProperties: false
+      required:
+      - from
+      - to
+      - total
+      - categories
+    ImportResult:
+      type: object
+      properties:
+        accepted:
+          type: integer
+        rejected:
+          type: integer
+        unprocessed:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              error:
+                type: string
+            additionalProperties: false
+            required:
+            - index
+            - error
+      additionalProperties: false
+      required:
+      - accepted
+      - rejected
+      - unprocessed
+      - errors
+    Ready:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - ready
+      additionalProperties: false
+      required:
+      - status
