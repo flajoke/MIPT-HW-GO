@@ -18,7 +18,15 @@ if (-not (Test-Path '.env')) {
 }
 & docker compose config --quiet
 if ($LASTEXITCODE -ne 0) { throw 'Invalid Compose configuration.' }
-& docker compose up --build -d --wait --wait-timeout 240
+& docker compose build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+try {
+    & docker compose up -d redis
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Redis is unavailable. Reports will use PostgreSQL.' }
+} catch {
+    Write-Warning 'Redis is unavailable. Reports will use PostgreSQL.'
+}
+& docker compose up --no-build -d --wait --wait-timeout 240 gateway
 if ($LASTEXITCODE -ne 0) { throw 'Startup failed. Run: docker compose logs --tail=100' }
 & docker compose ps
 Write-Host 'Ready. Next: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1'

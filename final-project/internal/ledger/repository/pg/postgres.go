@@ -10,6 +10,19 @@ import (
 type Postgres struct{ db *sql.DB }
 
 func New(db *sql.DB) *Postgres { return &Postgres{db} }
+
+func (p *Postgres) Version(ctx context.Context, user int64) (int64, error) {
+	var version int64
+	err := p.db.QueryRowContext(ctx, `SELECT COALESCE(
+		(SELECT version FROM user_cache_versions WHERE user_id=$1), 0)`, user).Scan(&version)
+	return version, err
+}
+
+func bumpVersion(ctx context.Context, tx *sql.Tx, user int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO user_cache_versions(user_id,version) VALUES($1,1)
+		ON CONFLICT(user_id) DO UPDATE SET version=user_cache_versions.version+1`, user)
+	return err
+}
 func lock(ctx context.Context, tx *sql.Tx, user int64, category string) error {
 	// Locks also exist when no budget row has been created yet.
 	_, e := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fmt.Sprintf("%d:%s", user, category))
@@ -26,6 +39,9 @@ func (p *Postgres) SetBudget(ctx context.Context, user int64, b domain.Budget) e
 	}
 	_, e = tx.ExecContext(ctx, `INSERT INTO budgets(user_id,category,limit_cents) VALUES($1,$2,$3) ON CONFLICT(user_id,category) DO UPDATE SET limit_cents=EXCLUDED.limit_cents`, user, b.Category, int64(b.Limit))
 	if e != nil {
+		return e
+	}
+	if e = bumpVersion(ctx, tx, user); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -71,6 +87,9 @@ func (p *Postgres) AddTransaction(ctx context.Context, user int64, t domain.Tran
 	}
 	e = tx.QueryRowContext(ctx, "INSERT INTO transactions(user_id,amount_cents,category,description,date) VALUES($1,$2,$3,$4,$5) RETURNING id", user, int64(t.Amount), t.Category, t.Description, t.Date).Scan(&t.ID)
 	if e != nil {
+		return t, e
+	}
+	if e = bumpVersion(ctx, tx, user); e != nil {
 		return t, e
 	}
 	return t, tx.Commit()

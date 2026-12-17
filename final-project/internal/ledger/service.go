@@ -5,6 +5,7 @@ import (
 	"cashcraft/internal/identity"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -14,10 +15,26 @@ type Service struct {
 	repo                 Repository
 	cache                Cache
 	reportTTL, budgetTTL time.Duration
+	cacheTimeout         time.Duration
+	observer             CacheObserver
 }
 
-func New(repo Repository, c Cache, reportTTL, budgetTTL time.Duration) *Service {
-	return &Service{repo, c, reportTTL, budgetTTL}
+const DefaultCacheTimeout = 150 * time.Millisecond
+
+type Options struct {
+	CacheTimeout time.Duration
+	Observer     CacheObserver
+}
+
+func New(repo Repository, c Cache, reportTTL, budgetTTL time.Duration, options ...Options) *Service {
+	s := &Service{repo: repo, cache: c, reportTTL: reportTTL, budgetTTL: budgetTTL, cacheTimeout: DefaultCacheTimeout}
+	if len(options) > 0 {
+		if options[0].CacheTimeout > 0 {
+			s.cacheTimeout = options[0].CacheTimeout
+		}
+		s.observer = options[0].Observer
+	}
+	return s
 }
 func user(ctx context.Context) (int64, error) {
 	id := identity.User(ctx)
@@ -25,13 +42,6 @@ func user(ctx context.Context) (int64, error) {
 		return 0, domain.ErrUnauthorized
 	}
 	return id, nil
-}
-func (s *Service) invalidate(ctx context.Context, id int64) {
-	if s.cache != nil {
-		if e := s.cache.Bump(ctx, id); e != nil {
-			log.Printf("cache invalidation failed user=%d: %v", id, e)
-		}
-	}
 }
 func (s *Service) SetBudget(ctx context.Context, b domain.Budget) error {
 	id, e := user(ctx)
@@ -41,11 +51,7 @@ func (s *Service) SetBudget(ctx context.Context, b domain.Budget) error {
 	if e = b.Validate(); e != nil {
 		return e
 	}
-	if e = s.repo.SetBudget(ctx, id, b); e != nil {
-		return e
-	}
-	s.invalidate(ctx, id)
-	return nil
+	return s.repo.SetBudget(ctx, id, b)
 }
 func (s *Service) AddTransaction(ctx context.Context, t domain.Transaction) (domain.Transaction, error) {
 	id, e := user(ctx)
@@ -55,11 +61,7 @@ func (s *Service) AddTransaction(ctx context.Context, t domain.Transaction) (dom
 	if e = t.Validate(); e != nil {
 		return t, e
 	}
-	t, e = s.repo.AddTransaction(ctx, id, t)
-	if e == nil {
-		s.invalidate(ctx, id)
-	}
-	return t, e
+	return s.repo.AddTransaction(ctx, id, t)
 }
 func (s *Service) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
 	id, e := user(ctx)
@@ -68,55 +70,87 @@ func (s *Service) ListTransactions(ctx context.Context) ([]domain.Transaction, e
 	}
 	return s.repo.ListTransactions(ctx, id)
 }
-func (s *Service) key(ctx context.Context, id int64, kind string) string {
+func (s *Service) lookup(kind, result string) {
+	if s.observer != nil {
+		s.observer.Lookup(kind, result)
+	}
+}
+
+func (s *Service) operation(kind, operation string, start time.Time, failed bool) {
+	if s.observer != nil {
+		s.observer.Operation(kind, operation, time.Since(start), failed)
+	}
+}
+
+func cached[T any](ctx context.Context, s *Service, id int64, kind, suffix string, ttl time.Duration, load func(context.Context) (T, error)) (T, error) {
+	var out T
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	if s.cache == nil {
-		return ""
+		s.lookup(kind, "bypass")
+		return load(ctx)
 	}
-	v, e := s.cache.Version(ctx, id)
-	if e != nil {
-		log.Printf("cache unavailable user=%d: %v", id, e)
-		return ""
+	// Read the durable version before calculating data. A concurrent write can
+	// only leave an unused old-version key, never poison the new version.
+	version, err := s.repo.Version(ctx, id)
+	if err != nil {
+		return out, err
 	}
-	return fmt.Sprintf("user:%d:%s:v%d", id, kind, v)
-}
-func (s *Service) read(ctx context.Context, key string, out any) bool {
-	if key == "" {
-		return false
-	}
-	b, e := s.cache.Get(ctx, key)
-	return e == nil && json.Unmarshal(b, out) == nil
-}
-func (s *Service) write(ctx context.Context, key string, value any, ttl time.Duration) {
-	if key == "" {
-		return
-	}
-	b, e := json.Marshal(value)
-	if e == nil {
-		if e = s.cache.Set(ctx, key, b, ttl); e != nil {
-			log.Printf("cache set failed: %v", e)
+	key := fmt.Sprintf("user:%d:%s:dbv%d", id, suffix, version)
+	// Get and Set share this deadline. Database work keeps the caller's context.
+	cacheCtx, cancel := context.WithTimeout(ctx, s.cacheTimeout)
+	defer cancel()
+	start := time.Now()
+	data, err := s.cache.Get(cacheCtx, key)
+	s.operation(kind, "get", start, err != nil && !errors.Is(err, ErrCacheMiss))
+	canWrite := err == nil || errors.Is(err, ErrCacheMiss)
+	result := "miss"
+	if err == nil {
+		start = time.Now()
+		err = json.Unmarshal(data, &out)
+		s.operation(kind, "decode", start, err != nil)
+		if err == nil {
+			s.lookup(kind, "hit")
+			log.Printf("%s cache hit user=%d key=%s", kind, id, key)
+			return out, ctx.Err()
 		}
 	}
+	if err != nil && !errors.Is(err, ErrCacheMiss) {
+		result = "error"
+		log.Printf("%s cache unavailable user=%d: %v", kind, id, err)
+	} else {
+		log.Printf("%s cache miss user=%d key=%s", kind, id, key)
+	}
+	s.lookup(kind, result)
+	out, err = load(ctx)
+	if err != nil {
+		return out, err
+	}
+	// Do not try another Redis operation after a failed read or spent budget.
+	if canWrite && cacheCtx.Err() == nil {
+		start = time.Now()
+		data, err = json.Marshal(out)
+		s.operation(kind, "encode", start, err != nil)
+		if err == nil && cacheCtx.Err() == nil {
+			start = time.Now()
+			err = s.cache.Set(cacheCtx, key, data, ttl)
+			s.operation(kind, "set", start, err != nil)
+			if err != nil {
+				log.Printf("%s cache set failed user=%d: %v", kind, id, err)
+			}
+		}
+	}
+	return out, ctx.Err()
 }
 func (s *Service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
 	id, e := user(ctx)
 	if e != nil {
 		return nil, e
 	}
-	if e = ctx.Err(); e != nil {
-		return nil, e
-	}
-	key := s.key(ctx, id, "budgets:all")
-	var out []domain.Budget
-	if s.read(ctx, key, &out) {
-		log.Printf("budgets cache hit user=%d key=%s", id, key)
-		return out, ctx.Err()
-	}
-	log.Printf("budgets cache miss user=%d", id)
-	out, e = s.repo.ListBudgets(ctx, id)
-	if e == nil {
-		s.write(ctx, key, out, s.budgetTTL)
-	}
-	return out, e
+	return cached(ctx, s, id, "budgets", "budgets:all", s.budgetTTL, func(ctx context.Context) ([]domain.Budget, error) {
+		return s.repo.ListBudgets(ctx, id)
+	})
 }
 func (s *Service) Report(ctx context.Context, from, to string) (domain.Report, error) {
 	id, e := user(ctx)
@@ -126,19 +160,7 @@ func (s *Service) Report(ctx context.Context, from, to string) (domain.Report, e
 	if e = domain.Period(from, to); e != nil {
 		return domain.Report{}, e
 	}
-	if e = ctx.Err(); e != nil {
-		return domain.Report{}, e
-	}
-	key := s.key(ctx, id, "report:summary:"+from+":"+to)
-	var out domain.Report
-	if s.read(ctx, key, &out) {
-		log.Printf("report cache hit user=%d key=%s", id, key)
-		return out, ctx.Err()
-	}
-	log.Printf("report cache miss user=%d period=%s..%s", id, from, to)
-	out, e = s.repo.Summary(ctx, id, from, to)
-	if e == nil {
-		s.write(ctx, key, out, s.reportTTL)
-	}
-	return out, e
+	return cached(ctx, s, id, "report", "report:summary:"+from+":"+to, s.reportTTL, func(ctx context.Context) (domain.Report, error) {
+		return s.repo.Summary(ctx, id, from, to)
+	})
 }

@@ -6,13 +6,17 @@ import (
 	"cashcraft/internal/config"
 	"cashcraft/internal/ledger"
 	ledgerpg "cashcraft/internal/ledger/repository/pg"
+	"cashcraft/internal/metrics"
 	"cashcraft/internal/rpc"
 	"cashcraft/internal/storage"
 	"cashcraft/internal/token"
 	"context"
+	"errors"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"time"
 )
@@ -29,10 +33,11 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	c, e := cache.Open(ctx, config.String("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), index)
+	cacheTimeout, e := config.Duration("CACHE_TIMEOUT", ledger.DefaultCacheTimeout)
 	if e != nil {
 		log.Fatal(e)
 	}
+	c := cache.New(config.String("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), index, cacheTimeout)
 	defer c.Client.Close()
 	reportTTL, e := config.Duration("REPORT_CACHE_TTL", 30*time.Second)
 	if e != nil {
@@ -46,14 +51,23 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	service := ledger.New(ledgerpg.New(db), c, reportTTL, budgetTTL)
+	monitor := metrics.NewCache()
+	metricsAddr := config.String("METRICS_ADDR", ":9091")
+	listener, e := net.Listen("tcp", metricsAddr)
+	if e != nil {
+		log.Fatal(e)
+	}
+	metricsServer := &http.Server{Handler: monitor.Handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	defer metricsServer.Close()
+	go func() {
+		log.Printf("Ledger metrics listening on %s/metrics", metricsAddr)
+		if err := metricsServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("metrics: %v", err)
+		}
+	}()
+	service := ledger.New(ledgerpg.New(db), c, reportTTL, budgetTTL, ledger.Options{CacheTimeout: cacheTimeout, Observer: monitor})
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(rpc.MaxMessage), grpc.MaxSendMsgSize(rpc.MaxMessage), grpc.UnaryInterceptor(rpc.Interceptor(tokens)))
 	pb.RegisterLedgerServiceServer(server, &rpc.Ledger{Service: service})
-	healthpb.RegisterHealthServer(server, &rpc.Health{Ready: func(ctx context.Context) error {
-		if e := db.PingContext(ctx); e != nil {
-			return e
-		}
-		return c.Client.Ping(ctx).Err()
-	}})
+	healthpb.RegisterHealthServer(server, &rpc.Health{Ready: db.PingContext})
 	rpc.Serve(server, config.String("LEDGER_LISTEN", ":50051"))
 }
