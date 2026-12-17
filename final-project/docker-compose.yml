@@ -14,6 +14,7 @@ x-app: &app
     REDIS_ADDR: redis:6379
     REDIS_DB: ${REDIS_DB:-0}
     REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    CACHE_TIMEOUT: ${CACHE_TIMEOUT:-150ms}
     REPORT_CACHE_TTL: ${REPORT_CACHE_TTL:-30s}
     BUDGET_CACHE_TTL: ${BUDGET_CACHE_TTL:-20s}
   stop_grace_period: 15s
@@ -53,11 +54,11 @@ services:
   ledger:
     <<: *app
     command: [/app/ledger]
+    ports:
+      - "127.0.0.1:${LEDGER_METRICS_PORT:-9091}:9091"
     depends_on:
       migrate:
         condition: service_completed_successfully
-      redis:
-        condition: service_healthy
     healthcheck:
       test: [CMD, /app/probe, grpc, localhost:50051]
       interval: 5s

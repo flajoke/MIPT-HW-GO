@@ -18,7 +18,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-Скрипт создаёт `.env` со случайными секретами, собирает сервисы, применяет миграции Goose и ждёт готовности. Повторный запуск сохраняет `.env` и данные. В Docker работают `db`, `redis`, `ledger`, `auth`, `gateway`; одноразовый `migrate` успешно завершается с кодом 0.
+Скрипт создаёт `.env` со случайными секретами, собирает сервисы, применяет миграции Goose и ждёт готовности API. Повторный запуск сохраняет `.env` и данные. В Docker работают `db`, `redis`, `ledger`, `auth`, `gateway`; одноразовый `migrate` успешно завершается с кодом 0. Redis запускается отдельно и не блокирует готовность приложения. При его недоступности отчёты и бюджеты читаются из PostgreSQL.
 
 Проверка приложения:
 
@@ -39,7 +39,15 @@ docker compose down
 
 Данные PostgreSQL остаются в томе. Чтобы запустить проект снова, выполните `start.ps1`. Если порт 8080 занят, измените `GATEWAY_PORT` в `.env`; затем запускайте проверку с параметром `-BaseUrl http://localhost:8081`.
 
-Ручной запуск на другой ОС: скопируйте `.env.example` в `.env`, задайте свои `POSTGRES_PASSWORD` и `JWT_SECRET` (не менее 32 байт), затем выполните `docker compose up --build -d --wait`.
+Ручной запуск на другой ОС: скопируйте `.env.example` в `.env`, задайте свои `POSTGRES_PASSWORD` и `JWT_SECRET` (не менее 32 байт), затем выполните:
+
+```sh
+docker compose build
+docker compose up -d redis
+docker compose up --no-build -d --wait --wait-timeout 240 gateway
+```
+
+Последняя команда запускает Gateway с обязательными зависимостями: PostgreSQL, миграциями, Auth и Ledger. Она не запускает Redis и не ждёт его healthcheck; её можно выполнить и при ошибке запуска Redis.
 
 ## API
 
@@ -81,18 +89,44 @@ CSV и bulk обрабатываются пулом из 1–32 воркеров
 
 ## Redis
 
-Ledger использует `go-redis/v9`. Настройки: `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD`, `REPORT_CACHE_TTL`, `BUDGET_CACHE_TTL`. В Compose адрес — `redis:6379`, при нативном запуске по умолчанию — `localhost:6379`.
+Ledger использует `go-redis/v9`. Настройки: `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD`, `CACHE_TIMEOUT`, `REPORT_CACHE_TTL`, `BUDGET_CACHE_TTL`. В Compose адрес — `redis:6379`, при нативном запуске по умолчанию — `localhost:6379`. При старте нет обязательного `Ping`: клиент подключается при обращении к кешу и восстанавливает соединения после появления Redis. Readiness Ledger проверяет только PostgreSQL.
 
 Отчёт кешируется в JSON на 30 секунд, бюджеты — на 20 секунд. Ключи содержат пользователя и версию данных:
 
 ```text
-user:<id>:report:summary:<from>:<to>:v<version>
-user:<id>:budgets:all:v<version>
+user:<id>:report:summary:<from>:<to>:dbv<version>
+user:<id>:budgets:all:dbv<version>
 ```
 
-После успешной записи версия пользователя увеличивается. Старые ключи истекают по TTL. Ошибка чтения Redis или повреждённый JSON приводят к чтению PostgreSQL. Если обновление версии не удалось, старый результат может сохраняться до TTL; запись в БД остаётся подтверждённой.
+Версия хранится в PostgreSQL (`user_cache_versions`) и увеличивается в той же SQL-транзакции, что и изменение бюджета или добавление расхода. Отклонённая или отменённая запись не меняет версию. Версия читается до расчёта отчёта, старые ключи истекают по TTL. Изменения во время недоступности Redis также меняют версию; после восстановления старые ключи не используются. Суффикс `dbv` отделяет их от ключей предыдущей схемы.
+
+`CACHE_TIMEOUT=150ms` задаёт один общий срок для чтения и записи кеша в рамках запроса. Повторных попыток Redis-команд нет. После ошибки чтения запись в кеш пропускается; если расчёт в БД исчерпал срок, запись также пропускается. Таймаут кеша не отменяет исходный контекст PostgreSQL: клиент получает рассчитанный результат, если БД успела ответить в пределах общего `REQUEST_TIMEOUT`. Ошибка Redis или повреждённый JSON приводят к чтению PostgreSQL.
 
 Для демонстрации вызовите один отчёт дважды, затем список бюджетов дважды. В `docker compose logs --tail=100 ledger` появятся `report cache miss/hit` и `budgets cache miss/hit`. Скрипт `demo.ps1` выполняет эти повторные запросы.
+
+Метрики Prometheus доступны по `http://localhost:9091/metrics` (порт на хосте — `LEDGER_METRICS_PORT`, адрес при нативном запуске Ledger — `METRICS_ADDR`, по умолчанию `:9091`). В Compose порт опубликован только на `127.0.0.1`:
+
+| Метрика | Значение |
+|---|---|
+| `cashcraft_cache_lookups_total{cache,result}` | Число `hit`, `miss`, `error`, `bypass` для `report` и `budgets` |
+| `cashcraft_cache_errors_total{cache,operation}` | Ошибки чтения, записи или сериализации |
+| `cashcraft_cache_operation_duration_seconds{cache,operation}` | Гистограмма времени операций |
+
+Пользователи, категории и ключи не входят в метки. Счётчики сбрасываются при перезапуске Ledger; для истории их может собирать Prometheus.
+
+Проверка работы без Redis:
+
+```powershell
+docker compose stop redis
+docker compose restart ledger
+Invoke-RestMethod http://localhost:8080/ready
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1
+docker compose start redis
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1
+(Invoke-WebRequest http://localhost:9091/metrics -UseBasicParsing).Content
+```
+
+После перезапуска дождитесь `/ready`. Оба прогона должны завершиться `ALL CHECKS PASSED.`; после запуска Redis появятся попадания в кеш без перезапуска Ledger.
 
 ## Google Таблица
 
@@ -134,7 +168,7 @@ go vet ./...
 docker run --rm --mount "type=bind,source=$($PWD.Path),target=/src" -w /src golang:1.27 go test -race -coverprofile=cover.out ./...
 ```
 
-Интеграционный тест `go test -race -tags=integration ./integration -v` использует отдельную тестовую БД из `TEST_DATABASE_URL` и Redis из `TEST_REDIS_ADDR`. Он проверяет реальные миграции, TTL, конкурентные лимиты и разделение данных. cover.out содержит профиль покрытия тестами.
+Интеграционный тест `go test -race -tags=integration ./integration -v` использует отдельную тестовую БД из `TEST_DATABASE_URL` и отдельный Redis из `TEST_REDIS_ADDR`. Он проверяет миграции, TTL, конкурентные лимиты, разделение данных, общий таймаут кеша и атомарность версии. Тест временно приостанавливает команды Redis через `CLIENT PAUSE`, поэтому его нельзя направлять в рабочий Redis. Unit-тесты дополнительно проверяют зависшее соединение, сохранение контекста БД, общий срок Get/Set и восстановление кеша. `cover.out` содержит профиль покрытия тестами.
 
 | Каталог | Назначение |
 |---|---|
@@ -144,6 +178,7 @@ docker run --rm --mount "type=bind,source=$($PWD.Path),target=/src" -w /src gola
 | `internal/*/repository/pg` | PostgreSQL-адаптеры |
 | `internal/gateway`, `internal/rpc` | HTTP- и gRPC-адаптеры |
 | `internal/cache`, `internal/token` | Redis и JWT |
+| `internal/metrics` | Метрики кеша Prometheus |
 | `migrations/` | SQL-миграции Goose |
 | `proto/`, `gen/` | gRPC-контракт и сгенерированный Go-код |
 | `google-sheets/` | Интерфейс на Google Apps Script |

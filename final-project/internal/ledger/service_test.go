@@ -17,6 +17,7 @@ import (
 type memoryRepo struct {
 	mu           sync.Mutex
 	budgets      map[int64]map[string]domain.Budget
+	versions     map[int64]int64
 	tx           map[int64][]domain.Transaction
 	next         int64
 	reads        int
@@ -25,7 +26,12 @@ type memoryRepo struct {
 }
 
 func newRepo() *memoryRepo {
-	return &memoryRepo{budgets: map[int64]map[string]domain.Budget{}, tx: map[int64][]domain.Transaction{}}
+	return &memoryRepo{versions: map[int64]int64{}, budgets: map[int64]map[string]domain.Budget{}, tx: map[int64][]domain.Transaction{}}
+}
+func (r *memoryRepo) Version(ctx context.Context, u int64) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.versions[u], ctx.Err()
 }
 func (r *memoryRepo) SetBudget(_ context.Context, u int64, b domain.Budget) error {
 	r.mu.Lock()
@@ -34,6 +40,7 @@ func (r *memoryRepo) SetBudget(_ context.Context, u int64, b domain.Budget) erro
 		r.budgets[u] = map[string]domain.Budget{}
 	}
 	r.budgets[u][b.Category] = b
+	r.versions[u]++
 	return nil
 }
 func (r *memoryRepo) ListBudgets(_ context.Context, u int64) ([]domain.Budget, error) {
@@ -79,6 +86,7 @@ func (r *memoryRepo) AddTransaction(ctx context.Context, u int64, v domain.Trans
 	r.next++
 	v.ID = r.next
 	r.tx[u] = append(r.tx[u], v)
+	r.versions[u]++
 	return v, nil
 }
 func (r *memoryRepo) ListTransactions(_ context.Context, u int64) ([]domain.Transaction, error) {
@@ -120,22 +128,24 @@ type cacheValue struct {
 	expires time.Time
 }
 type memoryCache struct {
-	mu       sync.Mutex
-	values   map[string]cacheValue
-	versions map[int64]int64
-	now      time.Time
-	fail     bool
+	mu     sync.Mutex
+	values map[string]cacheValue
+	now    time.Time
+	fail   bool
 }
 
 func newCache() *memoryCache {
-	return &memoryCache{values: map[string]cacheValue{}, versions: map[int64]int64{}, now: time.Now()}
+	return &memoryCache{values: map[string]cacheValue{}, now: time.Now()}
 }
 func (c *memoryCache) Get(_ context.Context, k string) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.values[k]
-	if c.fail || !ok || !c.now.Before(v.expires) {
-		return nil, fmt.Errorf("miss")
+	if c.fail {
+		return nil, fmt.Errorf("offline")
+	}
+	if !ok || !c.now.Before(v.expires) {
+		return nil, ErrCacheMiss
 	}
 	return append([]byte{}, v.b...), nil
 }
@@ -143,20 +153,6 @@ func (c *memoryCache) Set(_ context.Context, k string, b []byte, ttl time.Durati
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.values[k] = cacheValue{append([]byte{}, b...), c.now.Add(ttl)}
-	return nil
-}
-func (c *memoryCache) Version(_ context.Context, u int64) (int64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.fail {
-		return 0, fmt.Errorf("offline")
-	}
-	return c.versions[u], nil
-}
-func (c *memoryCache) Bump(_ context.Context, u int64) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.versions[u]++
 	return nil
 }
 func tx(amount domain.Money) domain.Transaction {
